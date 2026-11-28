@@ -1,7 +1,10 @@
 camera:
-  name: "Cam ngoài sân"
-  rtsp_url: "rtsp://localhost:8554/cam_c200_2"
+  name: "Webcam Dev"
+  rtsp_url: "rtsp://localhost:8554/webcam"
   reconnect_interval_seconds: 5
+  # Camera thật (nghiệm thu cuối / tinh chỉnh ngưỡng) — bỏ comment 2 dòng dưới và comment 2 dòng name/rtsp_url ở trên:
+  # name: "Cam ngoài sân"
+  # rtsp_url: "rtsp://localhost:8554/cam_c200_2"
 
 mode:
   active: "AWAY"                  # "AWAY" | "HOME"
