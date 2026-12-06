@@ -1,4 +1,4 @@
-"""Điểm khởi chạy ứng dụng (bản tối giản Task 1.2): Config + RTSPReader + cửa sổ OpenCV."""
+"""Điểm khởi chạy ứng dụng (Task 1.3): Config + RTSPReader + YOLODetector + cửa sổ OpenCV."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import unicodedata
 import cv2
 import numpy as np
 
+from core.detector import Detection, YOLODetector
 from core.stream_reader import ConnectionState, FramePacket, RTSPReader
 from utils.config_loader import AppConfig, ConfigError, load_config
 from utils.logger import get_logger, setup_logging
@@ -18,13 +19,21 @@ WINDOW_TITLE_PREFIX: str = "Smart Camera"
 PLACEHOLDER_SIZE: tuple[int, int] = (640, 360)  # (width, height)
 PLACEHOLDER_REFRESH_SECONDS: float = 0.5
 WAIT_KEY_MS: int = 5
-HEADLESS_SLEEP_SECONDS: float = 0.1
+HEADLESS_SLEEP_SECONDS: float = 0.02
 HEADLESS_STATUS_INTERVAL_SECONDS: float = 10.0
+FPS_WINDOW_SECONDS: float = 1.0
 QUIT_KEYS: frozenset[int] = frozenset({ord("q"), ord("Q")})
 
 HUD_FONT = cv2.FONT_HERSHEY_SIMPLEX
+HUD_SCALE: float = 0.6
+HUD_LINE_HEIGHT: int = 24
+HUD_PADDING: int = 10
+HUD_BG_ALPHA: float = 0.55
 HUD_COLOR_OK: tuple[int, int, int] = (0, 255, 0)
 HUD_COLOR_WARN: tuple[int, int, int] = (0, 200, 255)
+HUD_COLOR_TEXT: tuple[int, int, int] = (255, 255, 255)
+BOX_COLOR_PERSON: tuple[int, int, int] = (0, 255, 0)
+BOX_COLOR_OTHER: tuple[int, int, int] = (255, 160, 0)
 
 logger = get_logger("main")
 
@@ -37,32 +46,133 @@ def to_ascii(text: str) -> str:
     return stripped.encode("ascii", "ignore").decode("ascii").strip()
 
 
+class InferenceRunner:
+    """Điều tiết suy luận theo ``inference_fps`` và giữ kết quả mới nhất để vẽ.
+
+    Chỉ suy luận khi đã tới lượt theo chu kỳ VÀ có frame mới (không chạy lại trên
+    cùng một frame), nên tải GPU tỉ lệ với ``inference_fps`` chứ không theo FPS hiển thị.
+    """
+
+    def __init__(self, detector: YOLODetector, inference_fps: float) -> None:
+        self._detector = detector
+        self._period = 1.0 / inference_fps
+        self._next_run_at = 0.0
+        self._last_frame_id = -1
+        self._detections: list[Detection] = []
+        self._fps = 0.0
+        self._window_start = time.monotonic()
+        self._window_runs = 0
+
+    def maybe_run(self, packet: FramePacket | None) -> bool:
+        """Chạy suy luận nếu tới lượt; trả về ``True`` khi vừa có kết quả mới."""
+        if packet is None or packet.frame_id == self._last_frame_id:
+            return False
+        now = time.monotonic()
+        if now < self._next_run_at:
+            return False
+
+        self._detections = self._detector.detect(packet.image)
+        self._last_frame_id = packet.frame_id
+        # Giữ nhịp đều theo lịch; nếu bị trễ (frame về chậm) thì đặt lại lịch từ hiện tại.
+        self._next_run_at += self._period
+        if self._next_run_at <= now:
+            self._next_run_at = now + self._period
+
+        self._window_runs += 1
+        elapsed = now - self._window_start
+        if elapsed >= FPS_WINDOW_SECONDS:
+            self._fps = self._window_runs / elapsed
+            self._window_start = now
+            self._window_runs = 0
+        return True
+
+    def reset(self) -> None:
+        """Xóa kết quả cũ (khi mất kết nối) để không vẽ bbox lỗi thời."""
+        self._detections = []
+        self._last_frame_id = -1
+        self._fps = 0.0
+        self._window_start = time.monotonic()
+        self._window_runs = 0
+
+    @property
+    def detections(self) -> list[Detection]:
+        """Kết quả suy luận gần nhất."""
+        return self._detections
+
+    @property
+    def fps(self) -> float:
+        """Số lần suy luận/giây đo trong cửa sổ ~1 giây."""
+        return self._fps
+
+
 def _draw_text(image: np.ndarray, text: str, origin: tuple[int, int], color: tuple[int, int, int]) -> None:
-    # Viền đen dưới chữ để HUD đọc được trên mọi nền.
-    cv2.putText(image, text, origin, HUD_FONT, 0.7, (0, 0, 0), 4, cv2.LINE_AA)
-    cv2.putText(image, text, origin, HUD_FONT, 0.7, color, 2, cv2.LINE_AA)
+    # Chỉ dùng trên nền tối (panel HUD / khung chờ). Không vẽ viền bằng thickness lớn hơn
+    # vì font Hershey cộng thickness vào bước ký tự, viền sẽ lệch dần so với chữ.
+    cv2.putText(image, text, origin, HUD_FONT, HUD_SCALE, color, 1, cv2.LINE_AA)
 
 
-def render_view(reader: RTSPReader, packet: FramePacket | None, camera_label: str) -> np.ndarray:
-    """Tạo khung hiển thị: frame thật kèm HUD, hoặc khung chờ khi chưa/mất kết nối."""
+def draw_detections(image: np.ndarray, detections: list[Detection]) -> None:
+    """Vẽ bbox kèm nhãn ``class confidence`` lên ảnh (sửa trực tiếp ``image``)."""
+    for det in detections:
+        x1, y1, x2, y2 = (int(round(v)) for v in det.bbox)
+        color = BOX_COLOR_PERSON if det.class_name == "person" else BOX_COLOR_OTHER
+        cv2.rectangle(image, (x1, y1), (x2, y2), color, 2)
+        label = f"{det.class_name} {det.confidence:.2f}"
+        (text_w, text_h), baseline = cv2.getTextSize(label, HUD_FONT, HUD_SCALE, 1)
+        label_top = max(0, y1 - text_h - baseline - 4)
+        cv2.rectangle(image, (x1, label_top), (x1 + text_w + 6, label_top + text_h + baseline + 4), color, -1)
+        cv2.putText(
+            image, label, (x1 + 3, label_top + text_h + 2), HUD_FONT, HUD_SCALE, (0, 0, 0), 1, cv2.LINE_AA
+        )
+
+
+def draw_hud_panel(image: np.ndarray, lines: list[str], color: tuple[int, int, int]) -> None:
+    """Vẽ khối HUD ở góc DƯỚI-trái trên nền tối mờ (tránh đè OSD ngày giờ góc trên của camera)."""
+    height, width = image.shape[:2]
+    text_width = max(cv2.getTextSize(line, HUD_FONT, HUD_SCALE, 1)[0][0] for line in lines)
+    panel_w = min(width, text_width + 2 * HUD_PADDING)
+    panel_h = min(height, len(lines) * HUD_LINE_HEIGHT + HUD_PADDING)
+    top = height - panel_h
+    region = image[top:height, 0:panel_w]
+    region[:] = cv2.addWeighted(region, 1.0 - HUD_BG_ALPHA, np.zeros_like(region), HUD_BG_ALPHA, 0)
+    for index, line in enumerate(lines):
+        y = top + HUD_PADDING + (index + 1) * HUD_LINE_HEIGHT - 8
+        _draw_text(image, line, (HUD_PADDING, y), color)
+
+
+def render_view(
+    reader: RTSPReader,
+    packet: FramePacket | None,
+    camera_label: str,
+    runner: InferenceRunner,
+    device: str,
+) -> np.ndarray:
+    """Tạo khung hiển thị: frame kèm bbox + HUD, hoặc khung chờ khi chưa/mất kết nối."""
     state = reader.state
     if state is ConnectionState.CONNECTED and packet is not None:
         view = packet.image.copy()
-        _draw_text(view, camera_label, (10, 30), HUD_COLOR_OK)
-        _draw_text(view, f"Stream FPS: {reader.fps:.1f}", (10, 60), HUD_COLOR_OK)
-        _draw_text(view, f"Status: {state.value}", (10, 90), HUD_COLOR_OK)
+        draw_detections(view, runner.detections)
+        draw_hud_panel(
+            view,
+            [
+                camera_label,
+                f"Stream FPS: {reader.fps:.1f} | Infer FPS: {runner.fps:.1f}",
+                f"Device: {device} | Objects: {len(runner.detections)}",
+                f"Status: {state.value}",
+            ],
+            HUD_COLOR_OK,
+        )
         return view
 
     width, height = PLACEHOLDER_SIZE
     view = np.zeros((height, width, 3), dtype=np.uint8)
     message = "Dang ket noi..." if state is ConnectionState.CONNECTING else "Mat ket noi - dang thu lai..."
-    _draw_text(view, camera_label, (20, 40), HUD_COLOR_WARN)
-    _draw_text(view, f"Status: {state.value}", (20, 80), HUD_COLOR_WARN)
     _draw_text(view, message, (20, height // 2), HUD_COLOR_WARN)
+    draw_hud_panel(view, [camera_label, f"Status: {state.value}"], HUD_COLOR_WARN)
     return view
 
 
-def run_window_loop(reader: RTSPReader, camera_label: str) -> None:
+def run_window_loop(reader: RTSPReader, runner: InferenceRunner, camera_label: str, device: str) -> None:
     """Hiển thị cửa sổ OpenCV cho tới khi nhấn ``q`` hoặc đóng cửa sổ bằng nút X."""
     title = f"{WINDOW_TITLE_PREFIX} - {camera_label}"
     cv2.namedWindow(title, cv2.WINDOW_NORMAL)
@@ -73,13 +183,17 @@ def run_window_loop(reader: RTSPReader, camera_label: str) -> None:
         packet = reader.get_latest_frame()
         frame_id = packet.frame_id if packet is not None else -1
         now = time.monotonic()
-        # Chỉ vẽ lại khi có frame mới; màn hình chờ được làm mới thưa để không ăn CPU.
-        if reader.is_connected and frame_id != last_frame_id:
-            cv2.imshow(title, render_view(reader, packet, camera_label))
-            last_frame_id = frame_id
-        elif not reader.is_connected and now - last_placeholder_at >= PLACEHOLDER_REFRESH_SECONDS:
-            cv2.imshow(title, render_view(reader, packet, camera_label))
-            last_placeholder_at = now
+        if reader.is_connected:
+            inferred = runner.maybe_run(packet)
+            # Chỉ vẽ lại khi có frame mới hoặc kết quả AI mới.
+            if frame_id != last_frame_id or inferred:
+                cv2.imshow(title, render_view(reader, packet, camera_label, runner, device))
+                last_frame_id = frame_id
+        else:
+            runner.reset()
+            if now - last_placeholder_at >= PLACEHOLDER_REFRESH_SECONDS:
+                cv2.imshow(title, render_view(reader, packet, camera_label, runner, device))
+                last_placeholder_at = now
 
         key = cv2.waitKey(WAIT_KEY_MS) & 0xFF
         if key in QUIT_KEYS:
@@ -90,33 +204,44 @@ def run_window_loop(reader: RTSPReader, camera_label: str) -> None:
             return
 
 
-def run_headless_loop(reader: RTSPReader) -> None:
-    """Vòng lặp nền không cửa sổ: log trạng thái định kỳ, dừng bằng Ctrl+C."""
+def run_headless_loop(reader: RTSPReader, runner: InferenceRunner, device: str) -> None:
+    """Vòng lặp nền không cửa sổ: vẫn suy luận theo ``inference_fps``, log trạng thái định kỳ."""
     logger.info("show_window=false — chạy nền, nhấn Ctrl+C để thoát")
     next_status = time.monotonic()
     while True:
+        if reader.is_connected:
+            runner.maybe_run(reader.get_latest_frame())
+        else:
+            runner.reset()
         now = time.monotonic()
         if now >= next_status:
             packet = reader.get_latest_frame()
             logger.info(
-                "Trạng thái '%s': %s | FPS đọc luồng: %.1f | frame_id: %s",
-                reader.name, reader.state.value, reader.fps,
-                packet.frame_id if packet is not None else "-",
+                "Trạng thái '%s': %s | FPS đọc luồng: %.1f | FPS suy luận: %.1f (%s) | đối tượng: %d | frame_id: %s",
+                reader.name, reader.state.value, reader.fps, runner.fps, device,
+                len(runner.detections), packet.frame_id if packet is not None else "-",
             )
             next_status = now + HEADLESS_STATUS_INTERVAL_SECONDS
         time.sleep(HEADLESS_SLEEP_SECONDS)
 
 
-def run(config: AppConfig) -> None:
-    """Khởi động reader và vòng lặp hiển thị; luôn dọn dẹp tài nguyên khi thoát."""
+def run(config: AppConfig) -> int:
+    """Nạp model, khởi động reader và vòng lặp chính; luôn dọn dẹp tài nguyên khi thoát."""
+    try:
+        detector = YOLODetector(config.detector)
+    except Exception:
+        logger.exception("Không nạp được model '%s'", config.detector.model_path)
+        return 1
+
+    runner = InferenceRunner(detector, config.detector.inference_fps)
     reader = RTSPReader(config.camera)
     camera_label = to_ascii(config.camera.name) or "Camera"
     reader.start()
     try:
         if config.display.show_window:
-            run_window_loop(reader, camera_label)
+            run_window_loop(reader, runner, camera_label, detector.device)
         else:
-            run_headless_loop(reader)
+            run_headless_loop(reader, runner, detector.device)
     except KeyboardInterrupt:
         logger.info("Nhận Ctrl+C — đang thoát")
     finally:
@@ -126,6 +251,7 @@ def run(config: AppConfig) -> None:
             cv2.destroyAllWindows()
             cv2.waitKey(1)  # Cho HighGUI trên Windows xử lý sự kiện đóng cửa sổ.
         logger.info("Đã thoát sạch sau %.2fs", time.monotonic() - shutdown_started)
+    return 0
 
 
 def main() -> int:
@@ -144,15 +270,15 @@ def main() -> int:
         backup_count=config.logging.backup_count,
     )
     logger.info(
-        "Khởi động | camera='%s' | mode=%s | show_window=%s",
-        config.camera.name, config.mode.active, config.display.show_window,
+        "Khởi động | camera='%s' | mode=%s | show_window=%s | inference_fps=%s",
+        config.camera.name, config.mode.active, config.display.show_window, config.detector.inference_fps,
     )
     try:
-        run(config)
+        return run(config)
     except KeyboardInterrupt:
-        # Ctrl+C rơi vào đúng lúc đang dọn dẹp — vẫn coi là thoát bình thường.
-        logger.info("Nhận Ctrl+C trong lúc dọn dẹp — thoát")
-    return 0
+        # Ctrl+C rơi vào lúc đang nạp model hoặc đang dọn dẹp — vẫn coi là thoát bình thường.
+        logger.info("Nhận Ctrl+C — thoát")
+        return 0
 
 
 if __name__ == "__main__":
