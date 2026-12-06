@@ -1,4 +1,4 @@
-"""Điểm khởi chạy ứng dụng (Task 1.3): Config + RTSPReader + YOLODetector + cửa sổ OpenCV."""
+"""Điểm khởi chạy ứng dụng (Task 1.4): Config + RTSPReader + YOLODetector + ModeRouter + cửa sổ OpenCV."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import unicodedata
 import cv2
 import numpy as np
 
+from behaviors.base_behavior import BehaviorResult, ModeRouter, draw_roi
 from core.detector import Detection, YOLODetector
 from core.stream_reader import ConnectionState, FramePacket, RTSPReader
 from utils.config_loader import AppConfig, ConfigError, load_config
@@ -34,6 +35,9 @@ HUD_COLOR_WARN: tuple[int, int, int] = (0, 200, 255)
 HUD_COLOR_TEXT: tuple[int, int, int] = (255, 255, 255)
 BOX_COLOR_PERSON: tuple[int, int, int] = (0, 255, 0)
 BOX_COLOR_OTHER: tuple[int, int, int] = (255, 160, 0)
+FOOT_COLOR_INSIDE: tuple[int, int, int] = (0, 0, 255)
+FOOT_COLOR_OUTSIDE: tuple[int, int, int] = (200, 200, 200)
+FOOT_RADIUS: int = 6
 
 logger = get_logger("main")
 
@@ -126,6 +130,39 @@ def draw_detections(image: np.ndarray, detections: list[Detection]) -> None:
         )
 
 
+def draw_foot_points(image: np.ndarray, result: BehaviorResult) -> None:
+    """Vẽ chấm điểm chân đang kiểm tra: đỏ = trong ROI, xám = ngoài ROI."""
+    for point in result.foot_points:
+        color = FOOT_COLOR_INSIDE if point.inside_roi else FOOT_COLOR_OUTSIDE
+        center = (int(round(point.x)), int(round(point.y)))
+        cv2.circle(image, center, FOOT_RADIUS, color, -1, cv2.LINE_AA)
+        cv2.circle(image, center, FOOT_RADIUS, (0, 0, 0), 1, cv2.LINE_AA)
+
+
+def mode_hud_line(router: ModeRouter, result: BehaviorResult) -> str:
+    """Dòng HUD hiển thị mode và tiến độ bộ đếm frame liên tiếp (AWAY)."""
+    behavior = router.behavior
+    threshold = getattr(behavior, "consecutive_frames", None)
+    if threshold is None:
+        return f"Mode: {router.mode} | No alerts"
+    return f"Mode: {router.mode} | Streak: {result.consecutive_count}/{threshold}"
+
+
+def process_inference(
+    packet: FramePacket | None,
+    runner: InferenceRunner,
+    router: ModeRouter,
+    last_result: BehaviorResult,
+) -> tuple[bool, BehaviorResult]:
+    """Suy luận (nếu tới lượt) rồi chạy bộ luật hành vi; log WARNING khi có ``AlertEvent``."""
+    if packet is None or not runner.maybe_run(packet):
+        return False, last_result
+    result = router.process(packet.image, runner.detections)
+    if result.alert is not None:
+        logger.warning("CẢNH BÁO [%s] %s", router.mode, result.alert.message)
+    return True, result
+
+
 def draw_hud_panel(image: np.ndarray, lines: list[str], color: tuple[int, int, int]) -> None:
     """Vẽ khối HUD ở góc DƯỚI-trái trên nền tối mờ (tránh đè OSD ngày giờ góc trên của camera)."""
     height, width = image.shape[:2]
@@ -146,16 +183,21 @@ def render_view(
     camera_label: str,
     runner: InferenceRunner,
     device: str,
+    router: ModeRouter,
+    result: BehaviorResult,
 ) -> np.ndarray:
-    """Tạo khung hiển thị: frame kèm bbox + HUD, hoặc khung chờ khi chưa/mất kết nối."""
+    """Tạo khung hiển thị: frame kèm ROI + bbox + điểm chân + HUD, hoặc khung chờ khi mất kết nối."""
     state = reader.state
     if state is ConnectionState.CONNECTED and packet is not None:
         view = packet.image.copy()
+        draw_roi(view, router.behavior.roi_polygon)
         draw_detections(view, runner.detections)
+        draw_foot_points(view, result)
         draw_hud_panel(
             view,
             [
                 camera_label,
+                mode_hud_line(router, result),
                 f"Stream FPS: {reader.fps:.1f} | Infer FPS: {runner.fps:.1f}",
                 f"Device: {device} | Objects: {len(runner.detections)}",
                 f"Status: {state.value}",
@@ -168,31 +210,39 @@ def render_view(
     view = np.zeros((height, width, 3), dtype=np.uint8)
     message = "Dang ket noi..." if state is ConnectionState.CONNECTING else "Mat ket noi - dang thu lai..."
     _draw_text(view, message, (20, height // 2), HUD_COLOR_WARN)
-    draw_hud_panel(view, [camera_label, f"Status: {state.value}"], HUD_COLOR_WARN)
+    draw_hud_panel(view, [camera_label, f"Mode: {router.mode}", f"Status: {state.value}"], HUD_COLOR_WARN)
     return view
 
 
-def run_window_loop(reader: RTSPReader, runner: InferenceRunner, camera_label: str, device: str) -> None:
+def run_window_loop(
+    reader: RTSPReader, runner: InferenceRunner, router: ModeRouter, camera_label: str, device: str
+) -> None:
     """Hiển thị cửa sổ OpenCV cho tới khi nhấn ``q`` hoặc đóng cửa sổ bằng nút X."""
     title = f"{WINDOW_TITLE_PREFIX} - {camera_label}"
     cv2.namedWindow(title, cv2.WINDOW_NORMAL)
     last_frame_id = -1
     last_placeholder_at = 0.0
+    result = BehaviorResult()
 
     while True:
         packet = reader.get_latest_frame()
         frame_id = packet.frame_id if packet is not None else -1
         now = time.monotonic()
         if reader.is_connected:
-            inferred = runner.maybe_run(packet)
+            inferred, result = process_inference(packet, runner, router, result)
             # Chỉ vẽ lại khi có frame mới hoặc kết quả AI mới.
             if frame_id != last_frame_id or inferred:
-                cv2.imshow(title, render_view(reader, packet, camera_label, runner, device))
+                view = render_view(reader, packet, camera_label, runner, device, router, result)
+                cv2.imshow(title, view)
                 last_frame_id = frame_id
         else:
+            # Mất luồng: bỏ kết quả cũ và đưa bộ đếm frame liên tiếp về 0.
             runner.reset()
+            router.reset()
+            result = BehaviorResult()
             if now - last_placeholder_at >= PLACEHOLDER_REFRESH_SECONDS:
-                cv2.imshow(title, render_view(reader, packet, camera_label, runner, device))
+                view = render_view(reader, packet, camera_label, runner, device, router, result)
+                cv2.imshow(title, view)
                 last_placeholder_at = now
 
         key = cv2.waitKey(WAIT_KEY_MS) & 0xFF
@@ -204,22 +254,27 @@ def run_window_loop(reader: RTSPReader, runner: InferenceRunner, camera_label: s
             return
 
 
-def run_headless_loop(reader: RTSPReader, runner: InferenceRunner, device: str) -> None:
-    """Vòng lặp nền không cửa sổ: vẫn suy luận theo ``inference_fps``, log trạng thái định kỳ."""
+def run_headless_loop(reader: RTSPReader, runner: InferenceRunner, router: ModeRouter, device: str) -> None:
+    """Vòng lặp nền không cửa sổ: vẫn suy luận + chạy bộ luật hành vi, log trạng thái định kỳ."""
     logger.info("show_window=false — chạy nền, nhấn Ctrl+C để thoát")
     next_status = time.monotonic()
+    result = BehaviorResult()
     while True:
         if reader.is_connected:
-            runner.maybe_run(reader.get_latest_frame())
+            _, result = process_inference(reader.get_latest_frame(), runner, router, result)
         else:
             runner.reset()
+            router.reset()
+            result = BehaviorResult()
         now = time.monotonic()
         if now >= next_status:
             packet = reader.get_latest_frame()
             logger.info(
-                "Trạng thái '%s': %s | FPS đọc luồng: %.1f | FPS suy luận: %.1f (%s) | đối tượng: %d | frame_id: %s",
-                reader.name, reader.state.value, reader.fps, runner.fps, device,
-                len(runner.detections), packet.frame_id if packet is not None else "-",
+                "Trạng thái '%s': %s | mode: %s | FPS đọc luồng: %.1f | FPS suy luận: %.1f (%s) "
+                "| đối tượng: %d | frame liên tiếp: %d | frame_id: %s",
+                reader.name, reader.state.value, router.mode, reader.fps, runner.fps, device,
+                len(runner.detections), result.consecutive_count,
+                packet.frame_id if packet is not None else "-",
             )
             next_status = now + HEADLESS_STATUS_INTERVAL_SECONDS
         time.sleep(HEADLESS_SLEEP_SECONDS)
@@ -234,14 +289,15 @@ def run(config: AppConfig) -> int:
         return 1
 
     runner = InferenceRunner(detector, config.detector.inference_fps)
+    router = ModeRouter(config)
     reader = RTSPReader(config.camera)
     camera_label = to_ascii(config.camera.name) or "Camera"
     reader.start()
     try:
         if config.display.show_window:
-            run_window_loop(reader, runner, camera_label, detector.device)
+            run_window_loop(reader, runner, router, camera_label, detector.device)
         else:
-            run_headless_loop(reader, runner, detector.device)
+            run_headless_loop(reader, runner, router, detector.device)
     except KeyboardInterrupt:
         logger.info("Nhận Ctrl+C — đang thoát")
     finally:
