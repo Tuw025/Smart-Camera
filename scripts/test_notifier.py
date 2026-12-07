@@ -36,9 +36,9 @@ class RecordingZaloNotifier(ZaloBotNotifier):
     def __init__(self, secrets: Secrets, simulate_photo_error: bool) -> None:
         super().__init__(secrets)
         self._simulate_photo_error = simulate_photo_error
-        self.results: list[bool] = []
+        self.results: list[int] = []
 
-    def send(self, event: AlertEvent) -> bool:
+    def send(self, event: AlertEvent) -> int:
         """Gửi như bình thường và lưu kết quả để script kết luận PASS/FAIL."""
         delivered = super().send(event)
         self.results.append(delivered)
@@ -97,10 +97,11 @@ def main() -> int:
     # Mỗi người nhận tối đa 2 request (ảnh + văn bản dự phòng).
     worker.stop(timeout=2 * REQUEST_TIMEOUT_SECONDS * notifier.recipient_count + 5.0)
 
-    passed = first_accepted and not second_accepted and notifier.results == [True]
+    passed = first_accepted and not second_accepted and notifier.results == [notifier.recipient_count]
     logger.info(
-        "Sự kiện 1: %s | Sự kiện 2: %s | Kết quả: %s",
-        "đã gửi đủ người nhận" if notifier.results[:1] == [True] else "GỬI LỖI",
+        "Sự kiện 1: %d/%d người nhận | Sự kiện 2: %s | Kết quả: %s",
+        notifier.results[0] if notifier.results else 0,
+        notifier.recipient_count,
         "LỌT QUA cooldown" if second_accepted else "bị cooldown chặn",
         "PASS" if passed else "FAIL",
     )

@@ -1,4 +1,4 @@
-"""Điểm khởi chạy ứng dụng (Task 1.4): Config + RTSPReader + YOLODetector + ModeRouter + cửa sổ OpenCV."""
+"""Điểm khởi chạy ứng dụng: RTSPReader -> YOLODetector -> ModeRouter -> AsyncNotifierWorker + cửa sổ OpenCV."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import numpy as np
 
 from behaviors.base_behavior import BehaviorResult, ModeRouter, draw_roi
 from core.detector import Detection, YOLODetector
+from core.notifier import AsyncNotifierWorker, NotifierError, create_notifier_worker
 from core.stream_reader import ConnectionState, FramePacket, RTSPReader
 from utils.config_loader import AppConfig, ConfigError, load_config
 from utils.logger import get_logger, setup_logging
@@ -23,6 +24,9 @@ WAIT_KEY_MS: int = 5
 HEADLESS_SLEEP_SECONDS: float = 0.02
 HEADLESS_STATUS_INTERVAL_SECONDS: float = 10.0
 FPS_WINDOW_SECONDS: float = 1.0
+# Hai bước dừng chạy nối tiếp nên tổng phải < 2s (tiêu chí Graceful Shutdown).
+NOTIFIER_STOP_TIMEOUT_SECONDS: float = 1.0
+READER_STOP_TIMEOUT_SECONDS: float = 0.7
 QUIT_KEYS: frozenset[int] = frozenset({ord("q"), ord("Q")})
 
 HUD_FONT = cv2.FONT_HERSHEY_SIMPLEX
@@ -153,13 +157,16 @@ def process_inference(
     runner: InferenceRunner,
     router: ModeRouter,
     last_result: BehaviorResult,
+    notifier: AsyncNotifierWorker | None,
 ) -> tuple[bool, BehaviorResult]:
-    """Suy luận (nếu tới lượt) rồi chạy bộ luật hành vi; log WARNING khi có ``AlertEvent``."""
+    """Suy luận (nếu tới lượt), chạy bộ luật hành vi rồi giao ``AlertEvent`` cho notifier (không chặn)."""
     if packet is None or not runner.maybe_run(packet):
         return False, last_result
     result = router.process(packet.image, runner.detections)
     if result.alert is not None:
         logger.warning("CẢNH BÁO [%s] %s", router.mode, result.alert.message)
+        if notifier is not None:
+            notifier.submit(result.alert)
     return True, result
 
 
@@ -215,7 +222,12 @@ def render_view(
 
 
 def run_window_loop(
-    reader: RTSPReader, runner: InferenceRunner, router: ModeRouter, camera_label: str, device: str
+    reader: RTSPReader,
+    runner: InferenceRunner,
+    router: ModeRouter,
+    notifier: AsyncNotifierWorker | None,
+    camera_label: str,
+    device: str,
 ) -> None:
     """Hiển thị cửa sổ OpenCV cho tới khi nhấn ``q`` hoặc đóng cửa sổ bằng nút X."""
     title = f"{WINDOW_TITLE_PREFIX} - {camera_label}"
@@ -229,7 +241,7 @@ def run_window_loop(
         frame_id = packet.frame_id if packet is not None else -1
         now = time.monotonic()
         if reader.is_connected:
-            inferred, result = process_inference(packet, runner, router, result)
+            inferred, result = process_inference(packet, runner, router, result, notifier)
             # Chỉ vẽ lại khi có frame mới hoặc kết quả AI mới.
             if frame_id != last_frame_id or inferred:
                 view = render_view(reader, packet, camera_label, runner, device, router, result)
@@ -254,14 +266,20 @@ def run_window_loop(
             return
 
 
-def run_headless_loop(reader: RTSPReader, runner: InferenceRunner, router: ModeRouter, device: str) -> None:
+def run_headless_loop(
+    reader: RTSPReader,
+    runner: InferenceRunner,
+    router: ModeRouter,
+    notifier: AsyncNotifierWorker | None,
+    device: str,
+) -> None:
     """Vòng lặp nền không cửa sổ: vẫn suy luận + chạy bộ luật hành vi, log trạng thái định kỳ."""
     logger.info("show_window=false — chạy nền, nhấn Ctrl+C để thoát")
     next_status = time.monotonic()
     result = BehaviorResult()
     while True:
         if reader.is_connected:
-            _, result = process_inference(reader.get_latest_frame(), runner, router, result)
+            _, result = process_inference(reader.get_latest_frame(), runner, router, result, notifier)
         else:
             runner.reset()
             router.reset()
@@ -281,7 +299,12 @@ def run_headless_loop(reader: RTSPReader, runner: InferenceRunner, router: ModeR
 
 
 def run(config: AppConfig) -> int:
-    """Nạp model, khởi động reader và vòng lặp chính; luôn dọn dẹp tài nguyên khi thoát."""
+    """Khởi tạo notifier + model, chạy reader và vòng lặp chính; luôn dọn dẹp tài nguyên khi thoát."""
+    try:
+        notifier = create_notifier_worker(config)
+    except NotifierError as exc:
+        logger.error("Không khởi tạo được notifier: %s (hoặc đặt notifier.enabled: false)", exc)
+        return 1
     try:
         detector = YOLODetector(config.detector)
     except Exception:
@@ -292,17 +315,21 @@ def run(config: AppConfig) -> int:
     router = ModeRouter(config)
     reader = RTSPReader(config.camera)
     camera_label = to_ascii(config.camera.name) or "Camera"
-    reader.start()
     try:
+        if notifier is not None:
+            notifier.start()
+        reader.start()
         if config.display.show_window:
-            run_window_loop(reader, runner, router, camera_label, detector.device)
+            run_window_loop(reader, runner, router, notifier, camera_label, detector.device)
         else:
-            run_headless_loop(reader, runner, router, detector.device)
+            run_headless_loop(reader, runner, router, notifier, detector.device)
     except KeyboardInterrupt:
         logger.info("Nhận Ctrl+C — đang thoát")
     finally:
         shutdown_started = time.monotonic()
-        reader.stop()
+        if notifier is not None:
+            notifier.stop(timeout=NOTIFIER_STOP_TIMEOUT_SECONDS)
+        reader.stop(timeout=READER_STOP_TIMEOUT_SECONDS)
         if config.display.show_window:
             cv2.destroyAllWindows()
             cv2.waitKey(1)  # Cho HighGUI trên Windows xử lý sự kiện đóng cửa sổ.

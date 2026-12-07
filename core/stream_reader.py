@@ -94,7 +94,7 @@ class RTSPReader:
         logger.info("Khởi động RTSPReader cho '%s' (%s)", self._name, self._rtsp_url)
 
     def get_latest_frame(self) -> FramePacket | None:
-        """Trả về frame mới nhất (hoặc ``None`` nếu chưa từng đọc được frame nào)."""
+        """Trả về frame mới nhất (``None`` khi chưa có frame hoặc đang mất kết nối)."""
         with self._lock:
             return self._latest
 
@@ -152,6 +152,8 @@ class RTSPReader:
             self._state = state
             if state is not ConnectionState.CONNECTED:
                 self._fps = 0.0
+                # Bỏ frame cũ để sau khi kết nối lại, AI không phân tích hình trước lúc mất tín hiệu.
+                self._latest = None
 
     def _open_capture(self) -> cv2.VideoCapture | None:
         capture = cv2.VideoCapture(
